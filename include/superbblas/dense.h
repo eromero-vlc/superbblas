@@ -550,16 +550,30 @@ namespace superbblas {
             auto rank = std::min(m, n);
             bool info_checked = false;
 #    ifdef SUPERBBLAS_USE_CUDA
+            if (m < n) throw std::runtime_error("wtf");
             int lwork = 0;
-            gpuSolverCheck(cusolverDnXgesvdaStridedBatched_bufferSize(
-                getGpuSolverHandle(a.ctx()), CUSOLVER_EIG_MODE_VECTOR, rank, m, n, a.data(), m,
-                m * n, s.data(), rank, u.data(), m, m * rank, vt.data(), rank, rank * n, &lwork,
-                k));
+            unsigned int max_batched_size =
+                (std::numeric_limits<int>::max() + (std::size_t)m * n * 128ul - 1ul) /
+                ((std::size_t)m * n * 128ul);
+            cusolverStatus_t last_error;
+            while ((last_error = cusolverDnXgesvdaStridedBatched_bufferSize(
+                        getGpuSolverHandle(a.ctx()), CUSOLVER_EIG_MODE_VECTOR, rank, m, n, a.data(),
+                        m, m * n, s.data(), rank, u.data(), m, m * rank, vt.data(), rank, rank * n,
+                        &lwork, (int)std::min((std::size_t)max_batched_size, k))) !=
+                       CUSOLVER_STATUS_SUCCESS &&
+                   max_batched_size > 1) {
+                max_batched_size = (max_batched_size + 1u) / 2u;
+            }
+            gpuSolverCheck(last_error);
             vector<T, Gpu> work(lwork, a.ctx(), doCacheAlloc);
-            gpuSolverCheck(cusolverDnXgesvdaStridedBatched(
-                getGpuSolverHandle(a.ctx()), CUSOLVER_EIG_MODE_VECTOR, rank, m, n, a.data(), m,
-                m * n, s.data(), rank, u.data(), m, m * rank, vt.data(), rank, rank * n,
-                work.data(), work.size(), info.data(), nullptr, k));
+            for (std::size_t ki = 0; ki < k; ki += max_batched_size) {
+                const int kn = (int)std::min((std::size_t)max_batched_size, k - ki);
+                gpuSolverCheck(cusolverDnXgesvdaStridedBatched(
+                    getGpuSolverHandle(a.ctx()), CUSOLVER_EIG_MODE_VECTOR, rank, m, n,
+                    a.data() + m * n * ki, m, m * n, s.data() + rank * ki, rank,
+                    u.data() + m * rank * ki, m, m * rank, vt.data() + rank * n * ki, rank,
+                    rank * n, work.data(), work.size(), info.data() + ki, nullptr, kn));
+            }
 #    else
             int lwork = 2 * rank;
             vector<typename the_real<T>::type, Gpu> work(lwork * k, a.ctx(), doCacheAlloc);
@@ -1211,6 +1225,24 @@ namespace superbblas {
                 }
             }
 
+            // Consider to switch rows and columns
+            // NOTE: CUDA kernel for SVD only supports m<n rectangular matrices, so switch rows and columns in that case
+            bool switch_rows_and_cols = false;
+#ifdef SUPERBBLAS_USE_CUDA
+            {
+                auto is_in = [](auto o, char c) {
+                    return std::find(o.begin(), o.end(), c) != o.end();
+                };
+                std::size_t mr = 1, mc = 1;
+                for (std::size_t i = 0; i < Na; ++i) {
+                    if (is_in(t_labels, oa.at(i))) continue;
+                    if (is_in(orows_, oa.at(i))) mr *= dima.at(i);
+                    if (is_in(ocols_, oa.at(i))) mc *= dima.at(i);
+                }
+                if (mr < mc) switch_rows_and_cols = true;
+            }
+#endif
+
             // Get the singular value index label
             char n_label = 0;
             bool first_found = true;
@@ -1238,79 +1270,155 @@ namespace superbblas {
             if (!is_a_permutation(oy, concat(t_labels, ocols_, n_label)))
                 throw std::runtime_error("svd: invalid labels for tensor y");
 
-            // Reorder the tensor so can be processed by cholesky
-            auto t =
-                prepare_for_cholesky(pa, dima, oa, toNonConst(va), orows, ocols, comm, co,
-                                     true /* Force copy */, false /* don't check being square */);
+            if (!switch_rows_and_cols) {
+                // Reorder the tensor so can be processed by cholesky
+                auto t = prepare_for_cholesky(pa, dima, oa, toNonConst(va), orows, ocols, comm, co,
+                                              true /* Force copy */,
+                                              false /* don't check being square */);
 
-            Proc_ranges<Na> &paw = std::get<0>(t);
-            Coor<Na> &dimaw = std::get<1>(t);
-            Order<Na> &oaw = std::get<2>(t);
-            Components_tmpl<Na, T, XPU0, XPU1> &vaw = std::get<3>(t);
-            std::size_t rm = std::get<4>(t); // number of rows
-            std::size_t rn = std::get<5>(t); // number of columns
+                Proc_ranges<Na> &paw = std::get<0>(t);
+                Coor<Na> &dimaw = std::get<1>(t);
+                Order<Na> &oaw = std::get<2>(t);
+                Components_tmpl<Na, T, XPU0, XPU1> &vaw = std::get<3>(t);
+                std::size_t rm = std::get<4>(t); // number of rows
+                std::size_t rn = std::get<5>(t); // number of columns
 
-            // Check that the singular values have the right dimensions
-            if ((std::size_t)dims[std::find(os.begin(), os.end(), n_label) - os.begin()] !=
-                std::min(rm, rn))
-                throw std::runtime_error(
-                    "svd: the given singular values tensor does not have the proper dimensions");
+                // Check that the singular values have the right dimensions
+                if ((std::size_t)dims[std::find(os.begin(), os.end(), n_label) - os.begin()] !=
+                    std::min(rm, rn))
+                    throw std::runtime_error("svd: the given singular values tensor does not have "
+                                             "the proper dimensions");
 
-            // Apply alpha
-            if (alpha != T{1}) {
-                copy<Na, Na, T>(alpha, paw, {{}}, dimaw, dimaw, oaw, toConst(vaw), paw, {{}}, dimaw,
-                                oaw, vaw, comm, EWOp::Copy{}, co);
+                // Apply alpha
+                if (alpha != T{1}) {
+                    copy<Na, Na, T>(alpha, paw, {{}}, dimaw, dimaw, oaw, toConst(vaw), paw, {{}},
+                                    dimaw, oaw, vaw, comm, EWOp::Copy{}, co);
+                }
+
+                // Compute the ordering for tensors x, s and y: (rows,n,t), (n,t), (n,rows,t)
+                std::string on{n_label};
+                Order<Nx> oxw = concat<Nx>(orows_, on, t_labels, co);
+                Order<Ns> osw = concat<Ns>(std::string(), on, t_labels, co);
+                Order<Ny> oyw = concat<Ny>(ocols_, on, t_labels, co);
+
+                // Generate the working tensors
+
+                auto tx_ = get_output_partition(paw, dimaw, oaw, px, dimx, ox, oxw,
+                                                false /* do not report inconsistencies */);
+                Proc_ranges<Nx> &pxw = tx_.first;
+                const Coor<Nx> &dimxw = tx_.second;
+                auto vwx = like_this_components(pxw, vaw, comm, doCacheAlloc);
+
+                using Tr = typename the_real<T>::type;
+                auto ts_ = get_output_partition(paw, dimaw, oaw, pxw, dimxw, oxw, osw);
+                Proc_ranges<Ns> &psw = ts_.first;
+                const Coor<Ns> &dimsw = ts_.second;
+                auto vws = like_this_components_with_type<Tr>(psw, vaw, comm, doCacheAlloc);
+
+                auto ty_ = get_output_partition(paw, dimaw, oaw, pxw, dimxw, oxw, oyw);
+                Proc_ranges<Ny> &pyw = ty_.first;
+                const Coor<Ny> &dimyw = ty_.second;
+                auto vwy = like_this_components(pyw, vaw, comm, doCacheAlloc);
+
+                // Do the svd of the local pieces
+
+                for (unsigned int i = 0; i < vaw.first.size(); ++i) {
+                    const unsigned int componentId = vaw.first[i].componentId;
+                    std::size_t ki = volume(paw[comm.rank][componentId][1]) / rm / rn;
+                    if (ki == 0) continue;
+                    local_svd(ki, rm, rn, vaw.first[i].it, vws.first[i].it, vwx.first[i].it,
+                              vwy.first[i].it);
+                }
+                for (unsigned int i = 0; i < vaw.second.size(); ++i) {
+                    const unsigned int componentId = vaw.second[i].componentId;
+                    std::size_t ki = volume(paw[comm.rank][componentId][1]) / rm / rn;
+                    if (ki == 0) continue;
+                    local_svd(ki, rm, rn, vaw.second[i].it, vws.second[i].it, vwx.second[i].it,
+                              vwy.second[i].it);
+                }
+
+                // Copy the working tensors into the given tensors
+                copy<Ns, Ns, Tr>(Tr{1}, psw, {{}}, dimsw, dimsw, osw, toConst(vws), ps, {{}}, dims,
+                                 os, vs, comm, EWOp::Copy{}, co);
+                copy<Nx, Nx, T>(T{1}, pxw, {{}}, dimxw, dimxw, oxw, toConst(vwx), px, {{}}, dimx,
+                                ox, vx, comm, EWOp::Copy{}, co);
+                copy<Ny, Ny, T>(T{1}, pyw, {{}}, dimyw, dimyw, oyw, toConst(vwy), py, {{}}, dimy,
+                                oy, vy, comm, EWOp::Copy{}, co);
+            } else {
+                // Reorder the tensor so can be processed by cholesky
+                auto t = prepare_for_cholesky(pa, dima, oa, toNonConst(va), ocols, orows, comm, co,
+                                              true /* Force copy */,
+                                              false /* don't check being square */);
+
+                Proc_ranges<Na> &paw = std::get<0>(t);
+                Coor<Na> &dimaw = std::get<1>(t);
+                Order<Na> &oaw = std::get<2>(t);
+                Components_tmpl<Na, T, XPU0, XPU1> &vaw = std::get<3>(t);
+                std::size_t rm = std::get<4>(t); // number of rows
+                std::size_t rn = std::get<5>(t); // number of columns
+
+                // Check that the singular values have the right dimensions
+                if ((std::size_t)dims[std::find(os.begin(), os.end(), n_label) - os.begin()] !=
+                    std::min(rm, rn))
+                    throw std::runtime_error("svd: the given singular values tensor does not have "
+                                             "the proper dimensions");
+
+                // Apply alpha
+                if (alpha != T{1}) {
+                    copy<Na, Na, T>(alpha, paw, {{}}, dimaw, dimaw, oaw, toConst(vaw), paw, {{}},
+                                    dimaw, oaw, vaw, comm, EWOp::Copy{}, co);
+                }
+
+                // Compute the ordering for tensors x, s and y: (rows,n,t), (n,t), (n,rows,t)
+                std::string on{n_label};
+                Order<Nx> oxw = concat<Nx>(orows_, on, t_labels, co);
+                Order<Ns> osw = concat<Ns>(std::string(), on, t_labels, co);
+                Order<Ny> oyw = concat<Ny>(ocols_, on, t_labels, co);
+
+                // Generate the working tensors
+
+                auto tx_ = get_output_partition(paw, dimaw, oaw, px, dimx, ox, oxw,
+                                                false /* do not report inconsistencies */);
+                Proc_ranges<Nx> &pxw = tx_.first;
+                const Coor<Nx> &dimxw = tx_.second;
+                auto vwx = like_this_components(pxw, vaw, comm, doCacheAlloc);
+
+                using Tr = typename the_real<T>::type;
+                auto ts_ = get_output_partition(paw, dimaw, oaw, pxw, dimxw, oxw, osw);
+                Proc_ranges<Ns> &psw = ts_.first;
+                const Coor<Ns> &dimsw = ts_.second;
+                auto vws = like_this_components_with_type<Tr>(psw, vaw, comm, doCacheAlloc);
+
+                auto ty_ = get_output_partition(paw, dimaw, oaw, pxw, dimxw, oxw, oyw);
+                Proc_ranges<Ny> &pyw = ty_.first;
+                const Coor<Ny> &dimyw = ty_.second;
+                auto vwy = like_this_components(pyw, vaw, comm, doCacheAlloc);
+
+                // Do the svd of the local pieces
+
+                for (unsigned int i = 0; i < vaw.first.size(); ++i) {
+                    const unsigned int componentId = vaw.first[i].componentId;
+                    std::size_t ki = volume(paw[comm.rank][componentId][1]) / rm / rn;
+                    if (ki == 0) continue;
+                    local_svd(ki, rm, rn, vaw.first[i].it, vws.first[i].it, vwy.first[i].it,
+                              vwx.first[i].it);
+                }
+                for (unsigned int i = 0; i < vaw.second.size(); ++i) {
+                    const unsigned int componentId = vaw.second[i].componentId;
+                    std::size_t ki = volume(paw[comm.rank][componentId][1]) / rm / rn;
+                    if (ki == 0) continue;
+                    local_svd(ki, rm, rn, vaw.second[i].it, vws.second[i].it, vwy.second[i].it,
+                              vwx.second[i].it);
+                }
+
+                // Copy the working tensors into the given tensors
+                copy<Ns, Ns, Tr>(Tr{1}, psw, {{}}, dimsw, dimsw, osw, toConst(vws), ps, {{}}, dims,
+                                 os, vs, comm, EWOp::Copy{}, co);
+                copy<Nx, Nx, T>(T{1}, pxw, {{}}, dimxw, dimxw, oxw, toConst(vwx), px, {{}}, dimx,
+                                ox, vx, comm, EWOp::Copy{}, co);
+                copy<Ny, Ny, T>(T{1}, pyw, {{}}, dimyw, dimyw, oyw, toConst(vwy), py, {{}}, dimy,
+                                oy, vy, comm, EWOp::Copy{}, co);
             }
-
-            // Compute the ordering for tensors x, s and y: (rows,n,t), (n,t), (n,rows,t)
-            std::string on{n_label};
-            Order<Nx> oxw = concat<Nx>(orows_, on, t_labels, co);
-            Order<Ns> osw = concat<Ns>(std::string(), on, t_labels, co);
-            Order<Ny> oyw = concat<Ny>(ocols_, on, t_labels, co);
-
-            // Generate the working tensors
-
-            auto tx_ = get_output_partition(paw, dimaw, oaw, px, dimx, ox, oxw,
-                                            false /* do not report inconsistencies */);
-            Proc_ranges<Nx> &pxw = tx_.first;
-            const Coor<Nx> &dimxw = tx_.second;
-            auto vwx = like_this_components(pxw, vaw, comm, doCacheAlloc);
-
-            using Tr = typename the_real<T>::type;
-            auto ts_ = get_output_partition(paw, dimaw, oaw, pxw, dimxw, oxw, osw);
-            Proc_ranges<Ns> &psw = ts_.first;
-            const Coor<Ns> &dimsw = ts_.second;
-            auto vws = like_this_components_with_type<Tr>(psw, vaw, comm, doCacheAlloc);
-
-            auto ty_ = get_output_partition(paw, dimaw, oaw, pxw, dimxw, oxw, oyw);
-            Proc_ranges<Ny> &pyw = ty_.first;
-            const Coor<Ny> &dimyw = ty_.second;
-            auto vwy = like_this_components(pyw, vaw, comm, doCacheAlloc);
-
-            // Do the svd of the local pieces
-
-            for (unsigned int i = 0; i < vaw.first.size(); ++i) {
-                const unsigned int componentId = vaw.first[i].componentId;
-                std::size_t ki = volume(paw[comm.rank][componentId][1]) / rm / rn;
-                if (ki == 0) continue;
-                local_svd(ki, rm, rn, vaw.first[i].it, vws.first[i].it, vwx.first[i].it,
-                          vwy.first[i].it);
-            }
-            for (unsigned int i = 0; i < vaw.second.size(); ++i) {
-                const unsigned int componentId = vaw.second[i].componentId;
-                std::size_t ki = volume(paw[comm.rank][componentId][1]) / rm / rn;
-                if (ki == 0) continue;
-                local_svd(ki, rm, rn, vaw.second[i].it, vws.second[i].it, vwx.second[i].it,
-                          vwy.second[i].it);
-            }
-
-            // Copy the working tensors into the given tensors
-            copy<Ns, Ns, Tr>(Tr{1}, psw, {{}}, dimsw, dimsw, osw, toConst(vws), ps, {{}}, dims, os,
-                             vs, comm, EWOp::Copy{}, co);
-            copy<Nx, Nx, T>(T{1}, pxw, {{}}, dimxw, dimxw, oxw, toConst(vwx), px, {{}}, dimx, ox,
-                            vx, comm, EWOp::Copy{}, co);
-            copy<Ny, Ny, T>(T{1}, pyw, {{}}, dimyw, dimyw, oyw, toConst(vwy), py, {{}}, dimy, oy,
-                            vy, comm, EWOp::Copy{}, co);
 
             _t.stop();
             if (getDebugLevel() >= 1) {
