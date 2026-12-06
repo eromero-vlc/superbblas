@@ -37,14 +37,22 @@
 
 #ifdef SUPERBBLAS_CREATING_FLAGS
 #    if defined(SUPERBBLAS_USE_CUDA)
+EMIT_ifndef(SUPERBBLAS_USE_CUDA)
 EMIT_define(SUPERBBLAS_USE_CUDA)
+EMIT_endif
 #    elif defined(SUPERBBLAS_USE_HIP)
+EMIT_ifndef(SUPERBBLAS_USE_HIP)
 EMIT_define(SUPERBBLAS_USE_HIP)
+EMIT_endif
 #    else
+EMIT_ifndef(SUPERBBLAS_NOT_USE_GPU)
 EMIT_define(SUPERBBLAS_NOT_USE_GPU)
+EMIT_endif
 #    endif
 #    ifdef SUPERBBLAS_USE_MKL
+EMIT_ifndef(SUPERBBLAS_USE_MKL)
 EMIT_define(SUPERBBLAS_USE_MKL)
+EMIT_endif
 #    endif
 #endif
 
