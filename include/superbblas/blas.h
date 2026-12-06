@@ -40,7 +40,9 @@
 
 #ifdef SUPERBBLAS_CREATING_FLAGS
 #    ifdef SUPERBBLAS_USE_CBLAS
+EMIT_ifndef(SUPERBBLAS_USE_CBLAS)
 EMIT_define(SUPERBBLAS_USE_CBLAS)
+EMIT_endif
 #    endif
 #endif
 
